@@ -1,0 +1,714 @@
+"""
+基于数据库的认证路由 - 改进版
+替代原有的基于配置文件的认证机制
+"""
+
+import time
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
+from pydantic import BaseModel
+
+from app.services.auth_service import AuthService
+from app.services.user_service import user_service
+from app.models.user import UserCreate, UserUpdate
+from app.services.operation_log_service import log_operation
+from app.models.operation_log import ActionType
+from app.services.password_reset_service import password_reset_service, generate_code
+from app.services.email_service import send_reset_code, EmailNotConfiguredError
+from app.services.user_activity_service import user_activity_service
+from app.services.api_token_service import api_token_service
+from app.models.user_activity import ActivityType
+
+# 尝试导入日志管理器
+try:
+    from tradingagents.utils.logging_manager import get_logger
+except ImportError:
+    # 如果导入失败，使用标准日志
+    import logging
+    def get_logger(name: str) -> logging.Logger:
+        return logging.getLogger(name)
+
+logger = get_logger('auth_db')
+
+# 统一响应格式
+class ApiResponse(BaseModel):
+    success: bool = True
+    data: dict = {}
+    message: str = ""
+
+router = APIRouter()
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: dict
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+class RefreshTokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+class ResetPasswordRequest(BaseModel):
+    username: str
+    new_password: str
+
+class CreateUserRequest(BaseModel):
+    username: str
+    email: str
+    password: str
+    is_admin: bool = False
+
+class RegisterRequest(BaseModel):
+    username: str
+    email: str
+    password: str
+    confirm_password: str
+    agreement: bool = False
+
+class ForgotPasswordSendCodeRequest(BaseModel):
+    email: str
+
+class ForgotPasswordResetRequest(BaseModel):
+    email: str
+    code: str
+    new_password: str
+    confirm_password: str
+
+def _build_user_dict(user) -> dict:
+    """把 User 模型转为认证用户 dict（供 JWT 与 API Token 两条路径复用）"""
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "email": user.email,
+        "name": user.username,
+        "is_admin": user.is_admin,
+        "roles": ["admin"] if user.is_admin else ["user"],
+        "preferences": user.preferences.model_dump() if user.preferences else {}
+    }
+
+
+async def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    """获取当前用户信息"""
+    logger.debug(f"🔐 认证检查开始")
+    logger.debug(f"📋 Authorization header: {authorization[:20] if authorization else 'None'}...")
+
+    if not authorization:
+        logger.warning("❌ 没有Authorization header")
+        raise HTTPException(status_code=401, detail="No authorization header")
+
+    if not authorization.lower().startswith("bearer "):
+        logger.warning(f"❌ Authorization header格式错误: {authorization[:20]}...")
+        raise HTTPException(status_code=401, detail="Invalid authorization format")
+
+    token = authorization.split(" ", 1)[1]
+    logger.debug(f"🎫 提取的token长度: {len(token)}")
+    logger.debug(f"🎫 Token前20位: {token[:20]}...")
+
+    token_data = AuthService.verify_token(token)
+
+    user = None
+    if token_data:
+        user = await user_service.get_user_by_username(token_data.sub)
+    else:
+        # API Token 兜底（长期有效，凭吊销失效）
+        user = await api_token_service.find_user_by_token(token)
+
+    if not user:
+        logger.warning("❌ Token 验证失败")
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    if not user.is_active:
+        logger.warning(f"❌ 用户已禁用: {getattr(user, 'username', '')}")
+        raise HTTPException(status_code=401, detail="User is inactive")
+
+    logger.debug(f"✅ 认证成功，用户: {getattr(user, 'username', '')}")
+
+    return _build_user_dict(user)
+
+@router.post("/login")
+async def login(payload: LoginRequest, request: Request):
+    """用户登录"""
+    start_time = time.time()
+
+    # 获取客户端信息
+    ip_address = request.client.host if request.client else "unknown"
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"🔐 登录请求 - 用户名: {payload.username}, IP: {ip_address}")
+
+    try:
+        # 验证输入
+        if not payload.username or not payload.password:
+            logger.warning(f"❌ 登录失败 - 账号和密码为空")
+            await log_operation(
+                user_id="unknown",
+                username=payload.username or "unknown",
+                action_type=ActionType.USER_LOGIN,
+                action="用户登录",
+                details={"reason": "账号和密码不能为空"},
+                success=False,
+                error_message="账号和密码不能为空",
+                duration_ms=int((time.time() - start_time) * 1000),
+                ip_address=ip_address,
+                user_agent=user_agent
+            )
+            raise HTTPException(status_code=400, detail="账号和密码不能为空")
+
+        logger.info(f"🔍 开始认证用户: {payload.username}")
+
+        # 使用数据库认证
+        user = await user_service.authenticate_user(payload.username, payload.password)
+
+        logger.info(f"🔍 认证结果: user={'存在' if user else '不存在'}")
+
+        if not user:
+            logger.warning(f"❌ 登录失败 - 用户名或密码错误: {payload.username}")
+            await log_operation(
+                user_id="unknown",
+                username=payload.username,
+                action_type=ActionType.USER_LOGIN,
+                action="用户登录",
+                details={"reason": "用户名或密码错误"},
+                success=False,
+                error_message="用户名或密码错误",
+                duration_ms=int((time.time() - start_time) * 1000),
+                ip_address=ip_address,
+                user_agent=user_agent
+            )
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+
+        # 生成 token
+        token = AuthService.create_access_token(sub=user.username)
+        refresh_token = AuthService.create_access_token(sub=user.username, expires_delta=60*60*24*7)  # 7天有效期
+
+        # 记录登录成功日志
+        await log_operation(
+            user_id=str(user.id),
+            username=user.username,
+            action_type=ActionType.USER_LOGIN,
+            action="用户登录",
+            details={"login_method": "password"},
+            success=True,
+            duration_ms=int((time.time() - start_time) * 1000),
+            ip_address=ip_address,
+            user_agent=user_agent
+        )
+
+        # 记录用户行为埋点
+        await user_activity_service.log(
+            ActivityType.LOGIN,
+            {"id": str(user.id), "username": user.username},
+            request,
+            action=f"用户登录：{user.username}",
+            details={}
+        )
+
+        return {
+            "success": True,
+            "data": {
+                "access_token": token,
+                "refresh_token": refresh_token,
+                "expires_in": 60 * 60,
+                "user": {
+                    "id": str(user.id),
+                    "username": user.username,
+                    "email": user.email,
+                    "name": user.username,
+                    "is_admin": user.is_admin
+                }
+            },
+            "message": "登录成功"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ 登录异常: {e}")
+        await log_operation(
+            user_id="unknown",
+            username=payload.username or "unknown",
+            action_type=ActionType.USER_LOGIN,
+            action="用户登录",
+            details={"error": str(e)},
+            success=False,
+            error_message=f"系统错误: {str(e)}",
+            duration_ms=int((time.time() - start_time) * 1000),
+            ip_address=ip_address,
+            user_agent=user_agent
+        )
+        raise HTTPException(status_code=500, detail="登录过程中发生系统错误")
+
+@router.post("/refresh")
+async def refresh_token(payload: RefreshTokenRequest):
+    """刷新访问令牌"""
+    try:
+        logger.debug(f"🔄 收到refresh token请求")
+        logger.debug(f"📝 Refresh token长度: {len(payload.refresh_token) if payload.refresh_token else 0}")
+
+        if not payload.refresh_token:
+            logger.warning("❌ Refresh token为空")
+            raise HTTPException(status_code=401, detail="Refresh token is required")
+
+        # 验证refresh token
+        token_data = AuthService.verify_token(payload.refresh_token)
+        logger.debug(f"🔍 Token验证结果: {token_data is not None}")
+
+        if not token_data:
+            logger.warning("❌ Refresh token验证失败")
+            raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+        # 验证用户是否仍然存在且激活
+        user = await user_service.get_user_by_username(token_data.sub)
+        if not user or not user.is_active:
+            logger.warning(f"❌ 用户不存在或已禁用: {token_data.sub}")
+            raise HTTPException(status_code=401, detail="User not found or inactive")
+
+        logger.debug(f"✅ Token验证成功，用户: {token_data.sub}")
+
+        # 生成新的tokens
+        new_token = AuthService.create_access_token(sub=token_data.sub)
+        new_refresh_token = AuthService.create_access_token(sub=token_data.sub, expires_delta=60*60*24*7)
+
+        logger.debug(f"🎉 新token生成成功")
+
+        return {
+            "success": True,
+            "data": {
+                "access_token": new_token,
+                "refresh_token": new_refresh_token,
+                "expires_in": 60 * 60
+            },
+            "message": "Token刷新成功"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ Refresh token处理异常: {str(e)}")
+        raise HTTPException(status_code=401, detail=f"Token refresh failed: {str(e)}")
+
+@router.post("/logout")
+async def logout(request: Request, user: dict = Depends(get_current_user)):
+    """用户登出"""
+    start_time = time.time()
+
+    # 获取客户端信息
+    ip_address = request.client.host if request.client else "unknown"
+    user_agent = request.headers.get("user-agent", "")
+
+    try:
+        # 记录登出日志
+        await log_operation(
+            user_id=user["id"],
+            username=user["username"],
+            action_type=ActionType.USER_LOGOUT,
+            action="用户登出",
+            details={"logout_method": "manual"},
+            success=True,
+            duration_ms=int((time.time() - start_time) * 1000),
+            ip_address=ip_address,
+            user_agent=user_agent
+        )
+
+        # 记录用户行为埋点
+        await user_activity_service.log(
+            ActivityType.LOGOUT,
+            user,
+            request,
+            action=f"退出登录：{user.get('username', '')}",
+            details={}
+        )
+
+        return {
+            "success": True,
+            "data": {},
+            "message": "登出成功"
+        }
+    except Exception as e:
+        logger.error(f"记录登出日志失败: {e}")
+        return {
+            "success": True,
+            "data": {},
+            "message": "登出成功"
+        }
+
+@router.get("/me")
+async def me(user: dict = Depends(get_current_user)):
+    """获取当前用户信息"""
+    return {
+        "success": True,
+        "data": user,
+        "message": "获取用户信息成功"
+    }
+
+@router.put("/me")
+async def update_me(
+    payload: dict,
+    request: Request,
+    user: dict = Depends(get_current_user)
+):
+    """更新当前用户信息"""
+    try:
+        from app.models.user import UserUpdate, UserPreferences
+
+        # 构建更新数据
+        update_data = {}
+
+        # 更新邮箱
+        if "email" in payload:
+            update_data["email"] = payload["email"]
+
+        # 更新偏好设置（支持部分更新）
+        if "preferences" in payload:
+            # 获取当前偏好
+            current_prefs = user.get("preferences", {})
+
+            # 合并新的偏好设置
+            merged_prefs = {**current_prefs, **payload["preferences"]}
+
+            # 创建 UserPreferences 对象
+            update_data["preferences"] = UserPreferences(**merged_prefs)
+
+        # 如果有语言设置，更新到偏好中
+        if "language" in payload:
+            if "preferences" not in update_data:
+                # 获取当前偏好
+                current_prefs = user.get("preferences", {})
+                update_data["preferences"] = UserPreferences(**current_prefs)
+            update_data["preferences"].language = payload["language"]
+
+        # 如果有时区设置，更新到偏好中（如果需要）
+        # 注意：时区通常是系统级设置，不是用户级设置
+
+        # 调用服务更新用户
+        user_update = UserUpdate(**update_data)
+        updated_user = await user_service.update_user(user["username"], user_update)
+
+        if not updated_user:
+            raise HTTPException(status_code=400, detail="更新失败，邮箱可能已被使用")
+
+        # 记录用户行为埋点
+        await user_activity_service.log(
+            ActivityType.PROFILE_UPDATE,
+            user,
+            request,
+            action=f"更新个人资料：{user.get('username', '')}",
+            details={k: v for k, v in payload.items() if k in ("email",)}
+        )
+
+        # 返回更新后的用户信息
+        return {
+            "success": True,
+            "data": updated_user.model_dump(by_alias=True),
+            "message": "用户信息更新成功"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"更新用户信息失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"更新用户信息失败: {str(e)}")
+
+@router.post("/change-password")
+async def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    user: dict = Depends(get_current_user)
+):
+    """修改密码"""
+    try:
+        # 使用数据库服务修改密码
+        success = await user_service.change_password(
+            user["username"], 
+            payload.old_password, 
+            payload.new_password
+        )
+        
+        if not success:
+            raise HTTPException(status_code=400, detail="旧密码错误")
+
+        # 记录用户行为埋点
+        await user_activity_service.log(
+            ActivityType.PASSWORD_CHANGE,
+            user,
+            request,
+            action=f"修改密码：{user.get('username', '')}",
+            details={}
+        )
+
+        return {
+            "success": True,
+            "data": {},
+            "message": "密码修改成功"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"修改密码失败: {e}")
+        raise HTTPException(status_code=500, detail=f"修改密码失败: {str(e)}")
+
+@router.post("/reset-password")
+async def reset_password(
+    payload: ResetPasswordRequest,
+    request: Request,
+    user: dict = Depends(get_current_user)
+):
+    """重置密码（管理员操作）"""
+    try:
+        # 检查权限
+        if not user.get("is_admin", False):
+            raise HTTPException(status_code=403, detail="权限不足")
+
+        # 重置密码
+        success = await user_service.reset_password(payload.username, payload.new_password)
+        
+        if not success:
+            raise HTTPException(status_code=404, detail="用户不存在")
+
+        return {
+            "success": True,
+            "data": {},
+            "message": f"用户 {payload.username} 的密码已重置"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"重置密码失败: {e}")
+        raise HTTPException(status_code=500, detail=f"重置密码失败: {str(e)}")
+
+@router.post("/create-user")
+async def create_user(
+    payload: CreateUserRequest,
+    request: Request,
+    user: dict = Depends(get_current_user)
+):
+    """创建用户（管理员操作）"""
+    try:
+        # 检查权限
+        if not user.get("is_admin", False):
+            raise HTTPException(status_code=403, detail="权限不足")
+
+        # 创建用户
+        user_create = UserCreate(
+            username=payload.username,
+            email=payload.email,
+            password=payload.password
+        )
+        
+        new_user = await user_service.create_user(user_create)
+        
+        if not new_user:
+            raise HTTPException(status_code=400, detail="用户名或邮箱已存在")
+
+        # 如果需要设置为管理员
+        if payload.is_admin:
+            from pymongo import MongoClient
+            from app.core.config import settings
+            client = MongoClient(settings.MONGO_URI)
+            db = client[settings.MONGO_DB]
+            db.users.update_one(
+                {"username": payload.username},
+                {"$set": {"is_admin": True}}
+            )
+
+        return {
+            "success": True,
+            "data": {
+                "id": str(new_user.id),
+                "username": new_user.username,
+                "email": new_user.email,
+                "is_admin": payload.is_admin
+            },
+            "message": f"用户 {payload.username} 创建成功"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"创建用户失败: {e}")
+        raise HTTPException(status_code=500, detail=f"创建用户失败: {str(e)}")
+
+@router.get("/users")
+async def list_users(
+    skip: int = 0,
+    limit: int = 100,
+    user: dict = Depends(get_current_user)
+):
+    """获取用户列表（管理员操作）"""
+    try:
+        # 检查权限
+        if not user.get("is_admin", False):
+            raise HTTPException(status_code=403, detail="权限不足")
+
+        users = await user_service.list_users(skip=skip, limit=limit)
+        
+        return {
+            "success": True,
+            "data": {
+                "users": [user.model_dump() for user in users],
+                "total": len(users)
+            },
+            "message": "获取用户列表成功"
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"获取用户列表失败: {e}")
+        raise HTTPException(status_code=500, detail=f"获取用户列表失败: {str(e)}")
+
+@router.post("/register")
+async def register(payload: RegisterRequest, request: Request):
+    """公开注册 - 用户自主注册，注册即送体验金"""
+    start_time = time.time()
+    ip_address = request.client.host if request.client else "unknown"
+    user_agent = request.headers.get("user-agent", "")
+
+    # 校验
+    if not payload.username or len(payload.username) < 3 or len(payload.username) > 50:
+        raise HTTPException(status_code=400, detail="用户名需3-50字符")
+    if not payload.email or "@" not in payload.email:
+        raise HTTPException(status_code=400, detail="请提供有效邮箱")
+    if not payload.password or len(payload.password) < 6:
+        raise HTTPException(status_code=400, detail="密码至少6位")
+    if payload.password != payload.confirm_password:
+        raise HTTPException(status_code=400, detail="两次密码不一致")
+    if not payload.agreement:
+        raise HTTPException(status_code=400, detail="请同意用户协议")
+
+    # 创建用户
+    user_create = UserCreate(
+        username=payload.username,
+        email=payload.email,
+        password=payload.password,
+    )
+    new_user = await user_service.create_user(user_create)
+    if not new_user:
+        raise HTTPException(status_code=400, detail="用户名或邮箱已被注册")
+
+    from app.core.config import settings as app_settings
+    from app.billing.balance_service import balance_service
+
+    # 发放体验金
+    welcome_points = app_settings.WELCOME_BONUS_POINTS
+    balance_service.gift(str(new_user.id), welcome_points, "新用户注册赠送体验金")
+
+    # 发放后重新获取用户信息
+    updated_user = await user_service.get_user_by_id(str(new_user.id))
+
+    # 生成 token（注册即登录）
+    token = AuthService.create_access_token(sub=payload.username)
+    refresh_token = AuthService.create_access_token(sub=payload.username, expires_delta=60*60*24*7)
+
+    await log_operation(
+        user_id=str(new_user.id), username=payload.username,
+        action_type=ActionType.USER_LOGIN, action="用户注册",
+        details={"method": "register", "bonus_points": welcome_points},
+        success=True,
+        duration_ms=int((time.time() - start_time) * 1000),
+        ip_address=ip_address, user_agent=user_agent,
+    )
+
+    # 记录用户行为埋点
+    await user_activity_service.log(
+        ActivityType.REGISTER,
+        {"id": str(new_user.id), "username": payload.username},
+        request,
+        action=f"用户注册：{payload.username}",
+        details={}
+    )
+
+    return {
+        "success": True,
+        "data": {
+            "access_token": token,
+            "refresh_token": refresh_token,
+            "expires_in": 60 * 60,
+            "user": {
+                "id": str(updated_user.id),
+                "username": updated_user.username,
+                "email": updated_user.email,
+                "name": updated_user.username,
+                "is_admin": updated_user.is_admin if hasattr(updated_user, 'is_admin') else False,
+                "balance_points": getattr(updated_user, 'balance_points', welcome_points),
+            }
+        },
+        "message": "注册成功",
+    }
+
+
+@router.post("/forgot-password/send-code")
+async def forgot_password_send_code(payload: ForgotPasswordSendCodeRequest, request: Request):
+    """找回密码 - 发送验证码到注册邮箱"""
+    email = (payload.email or "").strip()
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="请输入有效的邮箱地址")
+
+    user = await user_service.get_user_by_email(email)
+    if not user:
+        raise HTTPException(status_code=400, detail="该邮箱未注册")
+
+    if await password_reset_service.is_in_cooldown(email):
+        raise HTTPException(status_code=429, detail="验证码发送过于频繁，请稍后再试")
+
+    code = generate_code()
+    await password_reset_service.store_code(email, code)
+
+    try:
+        await send_reset_code(email, code)
+    except EmailNotConfiguredError:
+        logger.error("邮件服务未配置，无法发送密码重置验证码")
+        await password_reset_service.clear_code(email)
+        raise HTTPException(status_code=500, detail="邮件服务暂不可用，请稍后再试或联系管理员")
+    except Exception as e:
+        logger.error(f"发送密码重置验证码失败: {e}")
+        await password_reset_service.clear_code(email)
+        raise HTTPException(status_code=500, detail="验证码发送失败，请稍后再试")
+
+    return {"success": True, "data": {}, "message": "验证码已发送至您的邮箱"}
+
+
+@router.post("/forgot-password/reset")
+async def forgot_password_reset(payload: ForgotPasswordResetRequest, request: Request):
+    """找回密码 - 校验验证码并重置密码"""
+    ip_address = request.client.host if request.client else "unknown"
+    user_agent = request.headers.get("user-agent", "")
+
+    email = (payload.email or "").strip()
+    if not payload.new_password or len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="密码至少6位")
+    if payload.new_password != payload.confirm_password:
+        raise HTTPException(status_code=400, detail="两次密码不一致")
+
+    ok, msg = await password_reset_service.verify_code(email, payload.code)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+
+    success = await user_service.reset_password_by_email(email, payload.new_password)
+    if not success:
+        raise HTTPException(status_code=400, detail="密码重置失败，请重试")
+
+    try:
+        user = await user_service.get_user_by_email(email)
+        await log_operation(
+            user_id=str(user.id) if user else "unknown",
+            username=user.username if user else email,
+            action_type=ActionType.USER_MANAGEMENT,
+            action="密码重置",
+            details={"method": "email_code"},
+            success=True,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    except Exception as e:
+        logger.error(f"记录密码重置操作日志失败: {e}")
+
+    return {"success": True, "data": {}, "message": "密码重置成功，请使用新密码登录"}

@@ -1,0 +1,16 @@
+{
+  "name": "TradingAgents-A",
+  "short_name": "TradingAgents-A",
+  "description": "A股多智能体股票分析平台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#409EFF",
+  "icons": [
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
